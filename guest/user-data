@@ -1,0 +1,118 @@
+#cloud-config
+# Provisions (and, with a new instance-id, updates) the websandbox guest.
+# B64 placeholders below are replaced by the launcher with base64 of the named guest/ file.
+users:
+  - name: browser
+    gecos: Sandbox Browser
+    shell: /bin/bash
+    lock_passwd: true
+  - name: agent
+    gecos: Command runner for steer sessions
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+  - name: egress
+    system: true
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+ssh_pwauth: false
+disable_root: true
+write_files:
+  - path: /usr/local/lib/websandbox/egress-bridge.py
+    encoding: b64
+    content: @B64:egress-bridge.py@
+  - path: /usr/local/lib/websandbox/steer-agent.py
+    encoding: b64
+    content: @B64:steer-agent.py@
+  - path: /etc/systemd/system/kiosk.service
+    encoding: b64
+    content: @B64:kiosk.service@
+  - path: /etc/systemd/system/egress-bridge.service
+    content: |
+      [Unit]
+      Description=Bridge 127.0.0.1:3128 to the host egress gate over virtio-serial
+      [Service]
+      User=egress
+      # "+" runs as root: hand the egress pipes (and only those) to the bridge's user
+      ExecStartPre=+/bin/sh -c 'chown egress /dev/virtio-ports/websandbox.egress.*'
+      ExecStart=/usr/bin/python3 /usr/local/lib/websandbox/egress-bridge.py
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/steer-agent.service
+    content: |
+      [Unit]
+      Description=Steering agent (only when the host attached a control port)
+      ConditionPathExists=/dev/virtio-ports/websandbox.ctl
+      ConditionPathExists=!/dev/disk/by-label/cidata
+      ConditionPathExists=!/dev/disk/by-label/CIDATA
+      [Service]
+      User=agent
+      ExecStartPre=+/bin/chown agent /dev/virtio-ports/websandbox.ctl
+      ExecStart=/usr/bin/python3 /usr/local/lib/websandbox/steer-agent.py
+      Restart=always
+      RestartSec=1
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/apt/apt.conf.d/90websandbox-proxy
+    content: |
+      Acquire::http::Proxy "http://127.0.0.1:3128";
+      Acquire::https::Proxy "http://127.0.0.1:3128";
+  - path: /etc/profile.d/websandbox-proxy.sh
+    content: |
+      # The VM has no network card; the only way out is the HTTP proxy on loopback.
+      export http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128
+      export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1
+  - path: /etc/sudoers.d/websandbox-proxy
+    permissions: '0440'
+    content: |
+      Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"
+  - path: /etc/pam.d/kiosk
+    content: |
+      auth     required pam_unix.so nullok
+      account  required pam_unix.so
+      session  required pam_unix.so
+      session  required pam_systemd.so
+  - path: /usr/local/bin/kiosk-browser
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      # QEMU's window advertises its own (small) initial size as the preferred mode.
+      # Pin the resolution instead (keep in step with WIDTH/HEIGHT in the launcher).
+      OUT=$(wlr-randr | awk 'NR==1 {print $1}')
+      wlr-randr --output "$OUT" --mode 1440x900 2>/dev/null || wlr-randr --output "$OUT" --custom-mode 1440x900
+      STEER=""
+      [ -e /dev/virtio-ports/websandbox.ctl ] && STEER="--remote-debugging-port=9222"
+      exec chromium --ozone-platform=wayland --disable-gpu --start-maximized \
+        --no-first-run --no-default-browser-check --password-store=basic \
+        --user-data-dir=/home/browser/profile \
+        --proxy-server=http://127.0.0.1:3128 $STEER
+  - path: /etc/chromium/policies/managed/websandbox.json
+    content: |
+      {
+        "ProxyMode": "fixed_servers",
+        "ProxyServer": "127.0.0.1:3128",
+        "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
+        "BrowserSignin": 0,
+        "PasswordManagerEnabled": false,
+        "DefaultBrowserSettingEnabled": false,
+        "MetricsReportingEnabled": false
+      }
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable egress-bridge.service steer-agent.service kiosk.service
+  - systemctl restart egress-bridge.service
+  - for i in $(seq 60); do python3 -c "import socket; socket.create_connection(('127.0.0.1', 3128), 1)" 2>/dev/null && break; sleep 0.5; done
+  - (id egress; ls -lL /dev/virtio-ports/ | head -4; systemctl is-active egress-bridge.service; journalctl -u egress-bridge.service -n 12 --no-pager -o cat) > /dev/ttyAMA0 2>&1
+  - systemctl mask systemd-networkd-wait-online.service
+  - apt-get update
+  - DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade
+  - DEBIAN_FRONTEND=noninteractive apt-get -y install chromium chromium-sandbox cage wlr-randr libpam-systemd dbus-user-session python3-websocket curl wget git jq unzip zip python3-pip python3-venv nodejs npm build-essential fonts-liberation fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk
+  - DEBIAN_FRONTEND=noninteractive apt-get -y purge openssh-server
+  - DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge
+  - apt-get clean
+  - systemctl set-default graphical.target
+  - systemctl mask serial-getty@ttyAMA0.service getty@tty2.service getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service
+  - test -x /usr/bin/chromium && test -x /usr/bin/cage && python3 -c "import websocket" && command -v git curl node npm pip3 gcc wlr-randr >/dev/null && id agent >/dev/null && echo "WEBSANDBOX_PROVISION_OK $(chromium --version)" > /dev/ttyAMA0
+power_state:
+  mode: poweroff
+  condition: true

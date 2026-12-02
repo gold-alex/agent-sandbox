@@ -1,0 +1,428 @@
+#!/bin/bash
+# websandbox — disposable, isolated VM for browsing the web.
+#
+#   websandbox                     start a full-screen browsing session (builds the VM on first use)
+#   websandbox run --window        same, in a window instead of full screen
+#   websandbox run --steer         add a control channel for `websandbox ctl` (combine with --window)
+#   websandbox run --headless      steerable session with no window at all
+#   websandbox ctl <command>       steer a running --steer session (see: websandbox ctl help)
+#   websandbox update              apply guest OS + browser security updates
+#   websandbox verify              boot a throwaway VM and try to break out of it
+#   websandbox build               (re)build the VM image from scratch
+#
+# Read AGENTS.md before changing anything here: it lists the security invariants.
+set -euo pipefail
+
+die() { echo "websandbox: $*" >&2; exit 1; }
+
+# Fail early, and closed, with something actionable.
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "requires macOS on Apple silicon"
+[ -x /usr/bin/sandbox-exec ] || die "sandbox-exec is missing; refusing to run without the macOS sandbox"
+command -v qemu-system-aarch64 >/dev/null || die "QEMU not found — install it with: brew install qemu"
+/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
+  || die "python3 not found — install the Xcode Command Line Tools: xcode-select --install"
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+mkdir -p "${WEBSANDBOX_HOME:-$HOME/.websandbox}"
+DATA=$(cd "${WEBSANDBOX_HOME:-$HOME/.websandbox}" && pwd -P)
+BASE="$DATA/base"
+RUN="$DATA/run"
+IMAGE="$BASE/disk.qcow2"
+IMG_URL="https://cloud.debian.org/images/cloud/trixie/latest"
+IMG_NAME="debian-13-generic-arm64.qcow2"
+QEMU=$(realpath "$(command -v qemu-system-aarch64)")
+case "$QEMU" in */Cellar/*) ;; *) die "expected Homebrew's qemu (found $QEMU); install it with: brew install qemu" ;; esac
+BREW="${QEMU%%/Cellar/*}"
+FIRMWARE="$BREW/share/qemu/edk2-aarch64-code.fd"
+[ -f "$FIRMWARE" ] || die "UEFI firmware not found at $FIRMWARE — reinstall qemu"
+# The real interpreter binary (not the /usr/bin shim), so the seatbelt can pin it.
+PYTHON=$(/usr/bin/python3 -I -c 'import sys, os; print(os.path.realpath(getattr(sys, "_base_executable", sys.executable)))')
+PYTHON_HOME=$("$PYTHON" -I -c 'import sys; print(sys.base_prefix)')
+# Apple's framework python re-spawns this binary; run it directly so nothing needs to exec.
+[ -x "$PYTHON_HOME/Resources/Python.app/Contents/MacOS/Python" ] && PYTHON="$PYTHON_HOME/Resources/Python.app/Contents/MacOS/Python"
+MEM_MB=4096
+CPUS=4
+WIDTH=1440
+HEIGHT=900
+EGRESS_PORTS=32   # concurrent connections the guest may have open through the gate (max 32)
+
+ancestors() { # seatbelt (literal ...) terms for every parent directory of $1
+  local p="$1"
+  while p=$(dirname "$p"); [ "$p" != "/" ]; do printf '(literal "%s") ' "$p"; done
+}
+
+# ---------------------------------------------------------------------------
+# Seatbelt (macOS sandbox) profiles. These confine the two HOST processes that
+# touch guest-controlled data, so that even a full VM escape into QEMU, or a bug
+# in the gate, lands in a process that cannot read your files, run programs or
+# reach your network.
+# ---------------------------------------------------------------------------
+
+# seatbelt_qemu RO_DIR GUI(0|1) — QEMU may read RO_DIR, read/write $SESSION/vm, nothing else
+seatbelt_qemu() {
+  cat <<EOF
+(version 1)
+(allow default)
+; files: system libraries, QEMU itself, the VM image and this session only
+(deny file-write*)
+(deny file-read*)
+(allow file-read*
+  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath "/Library/Fonts") (subpath "/Library/Apple") (subpath "/private/var/db/timezone")
+  (subpath "/dev")
+  (subpath "$BREW/Cellar") (subpath "$BREW/opt") (subpath "$BREW/lib") (subpath "$BREW/share"))
+(allow file-read-metadata $(ancestors "$1/x") $(ancestors "$SESSION/vm/x") $(ancestors "$BREW/x")
+  (literal "/private") (literal "/private/var") (literal "/private/var/db") (literal "/private/etc")
+  (literal "/usr") (literal "/Library") (literal "/tmp") (literal "/var") (literal "/etc"))
+(allow file-read* (subpath "$1"))
+(allow file-read* file-write* (subpath "$SESSION/vm"))
+(allow file-write-data (literal "/dev/null") (literal "/dev/dtracehelper"))
+; network: none. Only unix sockets — out to the egress gate, in on its own control sockets
+(deny network*)
+(allow network-outbound (remote unix-socket (path-literal "$SESSION/host/p.sock")))
+(allow network-bind network-inbound (local unix-socket (subpath "$SESSION/vm")))
+; no other programs, no reaching into other apps or hardware
+(deny process-fork)
+(deny process-exec*)
+(allow process-exec* (literal "$QEMU"))
+(deny lsopen)
+(deny appleevent-send)
+(deny signal (target others))
+(deny user-preference-write)
+(deny device-camera)
+(deny device-microphone)
+(deny mach-lookup (global-name "com.apple.pasteboard.1"))
+(deny iokit-open (iokit-user-client-class "IOHIDLibUserClient"))
+EOF
+  # Without a window QEMU has no business talking to the window server, other
+  # system services, or any device driver: close those too.
+  [ "$2" = 1 ] || cat <<EOF
+(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.system.notification_center") (global-name "com.apple.logd")
+  (global-name "com.apple.system.opendirectoryd.libinfo"))
+(deny iokit-open)
+EOF
+}
+
+seatbelt_proxy() { # the egress gate: deny by default, then only what a TCP relay needs
+  cat <<EOF
+(version 1)
+(deny default)
+; files: the system libraries and Python runtime it runs from, plus its own session files
+(allow file-read*
+  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath "/private/var/db/timezone")
+  (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random")
+  (subpath "$PYTHON_HOME") (subpath "$SESSION/host"))
+(allow file-read-metadata $(ancestors "$SESSION/host/x") $(ancestors "$PYTHON_HOME/x")
+  (literal "/private") (literal "/private/var") (literal "/private/var/db") (literal "/private/etc")
+  (literal "/usr") (literal "/dev") (literal "/tmp") (literal "/var") (literal "/etc"))
+(allow file-write* (literal "$SESSION/host/p.sock"))
+(allow file-write-data (literal "/dev/null"))
+(allow process-exec* (literal "$PYTHON"))
+(allow sysctl-read)
+(allow system-socket)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center") (global-name "com.apple.logd"))
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))
+; listen only on its own unix socket; talk to DNS and to the internet, never to this Mac
+(allow network-bind network-inbound (local unix-socket (path-literal "$SESSION/host/p.sock")))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(allow network-outbound (remote ip "*:*"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow network-bind (local ip "*:*"))
+EOF
+}
+
+SESSION=""
+PROXY_PID=""
+QEMU_PID=""
+cleanup() {
+  [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+  [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
+  [ -n "$SESSION" ] && rm -rf "$SESSION"
+  SESSION=""; PROXY_PID=""; QEMU_PID=""
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+sweep_stale() { # remove session dirs whose owning process is gone
+  local d
+  for d in "$RUN"/s.*; do
+    [ -d "$d" ] || continue
+    kill -0 "$(cat "$d/pid" 2>/dev/null || echo 0)" 2>/dev/null || rm -rf "$d"
+  done
+}
+
+# Session layout:  $SESSION/host  — gate socket, profiles, logs (QEMU cannot touch)
+#                  $SESSION/vm    — overlay disk, temp, control sockets (QEMU read/write)
+new_session() {
+  mkdir -p "$RUN" "$BASE"; chmod 700 "$DATA" "$RUN"
+  sweep_stale
+  SESSION=$(mktemp -d "$RUN/s.XXXXXX")
+  mkdir "$SESSION/host" "$SESSION/vm" "$SESSION/vm/tmp"
+  echo $$ > "$SESSION/pid"
+}
+
+start_proxy() {
+  cp "$HERE/proxy.py" "$SESSION/host/proxy.py"
+  seatbelt_proxy > "$SESSION/host/proxy.sb"
+  (cd / && exec sandbox-exec -f "$SESSION/host/proxy.sb" "$PYTHON" -I "$SESSION/host/proxy.py" "$SESSION/host/p.sock") \
+    2> "$SESSION/host/proxy.log" &
+  PROXY_PID=$!
+  local i
+  for i in $(seq 50); do [ -S "$SESSION/host/p.sock" ] && return 0; sleep 0.1; done
+  die "egress gate failed to start: $(cat "$SESSION/host/proxy.log")"
+}
+
+# run_vm RO_DIR DISK STEER(0|1) [extra qemu args...]
+run_vm() {
+  local ro="$1" disk="$2" steer="$3" i; shift 3
+  local args=(
+    -name websandbox -nodefaults -no-user-config
+    -machine virt,accel=hvf -cpu host -smp "$CPUS" -m "$MEM_MB"
+    -bios "$FIRMWARE"
+    -drive "if=virtio,format=qcow2,file=$disk,discard=unmap"
+    -device virtio-rng-pci
+    -device "virtio-gpu-pci,xres=$WIDTH,yres=$HEIGHT"
+    -device virtio-keyboard-pci -device virtio-tablet-pci
+    -monitor none -parallel none
+  )
+  # The guest kernel takes at most 7 ports per virtio-serial device: 5 devices = 35 ports.
+  for i in 0 1 2 3 4; do args+=(-device "virtio-serial-pci,id=vs$i,max_ports=8"); done
+  # No network device. Egress = a pool of virtio-serial pipes to the gate's unix socket.
+  for i in $(seq 0 $((EGRESS_PORTS - 1))); do
+    args+=(-chardev "socket,id=e$i,path=$SESSION/host/p.sock"
+           -device "virtserialport,bus=vs$((i % 5)).0,chardev=e$i,name=websandbox.egress.$i")
+  done
+  if [ "$steer" = 1 ]; then
+    args+=(-qmp "unix:$SESSION/vm/qmp.sock,server=on,wait=off"
+           -chardev "socket,id=ctl,path=$SESSION/vm/ctl.sock,server=on,wait=off"
+           -device "virtserialport,bus=vs4.0,chardev=ctl,name=websandbox.ctl")
+  fi
+  local gui=1
+  case " $* " in *" -display none "*) gui=0 ;; esac
+  seatbelt_qemu "$ro" "$gui" > "$SESSION/host/qemu.sb"
+  (cd / && TMPDIR="$SESSION/vm/tmp" exec sandbox-exec -f "$SESSION/host/qemu.sb" "$QEMU" "${args[@]}" "$@") &
+  QEMU_PID=$!
+  wait "$QEMU_PID" || true
+  QEMU_PID=""
+}
+
+# make_seed USER_DATA_FILE ID — cloud-init disk at $SESSION/vm/seed.iso
+make_seed() {
+  mkdir "$SESSION/host/seed"
+  cp "$1" "$SESSION/host/seed/user-data"
+  printf 'instance-id: %s\nlocal-hostname: websandbox\n' "$2" > "$SESSION/host/seed/meta-data"
+  hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata \
+    -o "$SESSION/vm/seed.iso" "$SESSION/host/seed"
+}
+
+b64_template() { # expand @B64:name@ placeholders with base64 of guest/name
+  "$PYTHON" -I -c '
+import base64, re, sys
+root = sys.argv[1]
+sys.stdout.write(re.sub(r"@B64:([\w.-]+)@",
+    lambda m: base64.b64encode(open(root + "/" + m.group(1), "rb").read()).decode(),
+    sys.stdin.read()))' "$HERE/guest"
+}
+
+# provision DISK ID — boot headless with the provisioning seed
+provision() {
+  b64_template < "$HERE/guest/user-data" > "$SESSION/host/user-data"
+  make_seed "$SESSION/host/user-data" "$2"
+  start_proxy
+  run_vm "$SESSION/vm" "$1" 0 -display none -serial "file:$SESSION/vm/serial.log" -no-reboot \
+    -drive "if=virtio,format=raw,readonly=on,file=$SESSION/vm/seed.iso"
+  cp "$SESSION/vm/serial.log" "$BASE/last-provision.log"
+  grep -a "WEBSANDBOX_PROVISION_OK" "$SESSION/vm/serial.log" \
+    || die "provisioning failed — see $BASE/last-provision.log"
+}
+
+install_image() { # move a provisioned disk into place as the read-only golden image
+  # It must be a standalone qcow2: a backing-file reference would make later sessions open another path.
+  qemu-img info --output=json "$1" | grep -q '"backing-filename"' && die "provisioned image references a backing file; refusing to install it"
+  rm -f "$IMAGE"; mv "$1" "$IMAGE"; chmod 444 "$IMAGE"
+}
+
+cmd_build() {
+  new_session
+  local want cache="$DATA/cache/$IMG_NAME"
+  mkdir -p "$DATA/cache"
+  want=$(curl -fsSL "$IMG_URL/SHA512SUMS" | awk -v f="$IMG_NAME" '$2 == f {print $1}')
+  [ -n "$want" ] || die "could not fetch image checksum"
+  sha512() { shasum -a 512 "$1" 2>/dev/null | awk '{print $1}'; }
+  if [ "$(sha512 "$cache")" != "$want" ]; then
+    echo "Downloading Debian 13 (arm64) cloud image..."
+    curl -fL --progress-bar -o "$cache" "$IMG_URL/$IMG_NAME"
+    [ "$(sha512 "$cache")" = "$want" ] || die "image checksum mismatch"
+  fi
+  cp -c "$cache" "$SESSION/vm/disk.qcow2"
+  qemu-img resize -q "$SESSION/vm/disk.qcow2" 12G
+  echo "Provisioning guest (installs Chromium; takes several minutes)..."
+  provision "$SESSION/vm/disk.qcow2" "build-$(date +%s)"
+  install_image "$SESSION/vm/disk.qcow2"
+  echo "Built $IMAGE"
+}
+
+cmd_update() {
+  [ -f "$IMAGE" ] || die "no image yet — run: websandbox build"
+  new_session
+  ls -d "$RUN"/s.* | grep -qv "^$SESSION$" && die "close running sessions first"
+  cp -c "$IMAGE" "$SESSION/vm/disk.qcow2"; chmod 600 "$SESSION/vm/disk.qcow2"
+  echo "Applying guest updates..."
+  provision "$SESSION/vm/disk.qcow2" "update-$(date +%s)"
+  install_image "$SESSION/vm/disk.qcow2"
+  echo "Updated $IMAGE"
+}
+
+cmd_run() {
+  # Default: full screen, scaled to fit (cmd-F toggles). --window: a 1:1 window (small on
+  # Retina displays; View > Zoom To Fit makes it resizable).
+  local steer=0 display="cocoa,zoom-to-fit=on,full-screen=on" a
+  for a in "$@"; do
+    case "$a" in
+      --steer)    steer=1 ;;
+      --window)   display="cocoa" ;;
+      --headless) steer=1; display=none ;;
+      *)          die "unknown option: $a" ;;
+    esac
+  done
+  [ -f "$IMAGE" ] || { cmd_build; cleanup; }
+  new_session
+  qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGE" "$SESSION/vm/disk.qcow2"
+  start_proxy
+  run_vm "$BASE" "$SESSION/vm/disk.qcow2" "$steer" -display "$display" -serial none
+}
+
+cmd_verify() {
+  [ -f "$IMAGE" ] || die "no image yet — run: websandbox build"
+  new_session
+  local lan port fails=0 canary i who t
+  lan=$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null) \
+    || die "verify needs a network connection (no default route found)"
+
+  # canary: a listener on this Mac, on all interfaces, that nothing sandboxed may reach
+  "$PYTHON" -I -c '
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+for port in (8443, 8080, 0):          # prefer a port the gate allows, so refusals are about the address
+    try: s.bind(("0.0.0.0", port)); break
+    except OSError: pass
+s.listen(64)
+open(sys.argv[1] + ".port", "w").write(str(s.getsockname()[1]))
+while True:
+    c, a = s.accept(); open(sys.argv[1], "a").write("hit from %s\n" % a[0]); c.close()
+' "$SESSION/host/canary.hits" &
+  canary=$!
+  for i in $(seq 50); do [ -s "$SESSION/host/canary.hits.port" ] && break; sleep 0.1; done
+  port=$(cat "$SESSION/host/canary.hits.port") || die "canary listener failed to start"
+  # prove the canary is live and reachable on both addresses before trusting its silence
+  { nc -z -w 3 127.0.0.1 "$port" && nc -z -w 3 "$lan" "$port"; } 2>/dev/null || die "canary not reachable from the host"
+  sleep 0.3
+  [ "$(wc -l < "$SESSION/host/canary.hits" | tr -d ' ')" = 2 ] || die "canary did not record the host self-test"
+  : > "$SESSION/host/canary.hits"
+  echo "canary listening on 127.0.0.1 and $lan port $port (self-test recorded)"
+
+  # expect_fail PROFILE NAME CMD... — CMD must fail when run under PROFILE
+  expect_fail() {
+    local profile="$1" name="$2"; shift 2
+    if (cd / && sandbox-exec -f "$profile" "$@") >/dev/null 2>&1
+    then echo "FAIL $name (succeeded)"; fails=$((fails+1)); else echo "PASS $name denied"; fi
+  }
+  # the real profiles, plus permission to exec the test tools themselves
+  local tools='(literal "/bin/ls") (literal "/bin/cat") (literal "/usr/bin/touch") (literal "/usr/bin/nc") (literal "/usr/bin/curl") (literal "/usr/bin/pbpaste") (literal "/usr/bin/open") (literal "/usr/bin/true")'
+  for who in qemu-window qemu-headless gate; do
+    t="$SESSION/host/test-$who.sb"
+    if [ $who = qemu-window ]; then
+      echo "== host seatbelt: an attacker who has taken over QEMU (full VM escape), windowed session =="
+      { seatbelt_qemu "$BASE" 1; echo "(allow process-exec* $tools)"; } > "$t"
+    elif [ $who = qemu-headless ]; then
+      echo "== host seatbelt: an attacker who has taken over QEMU (full VM escape), headless session =="
+      { seatbelt_qemu "$BASE" 0; echo "(allow process-exec* $tools)"; } > "$t"
+    else
+      echo "== host seatbelt: an attacker who has taken over the egress gate =="
+      { seatbelt_proxy; echo "(allow process-exec* $tools)"; } > "$t"
+    fi
+    # control: the instrumented profile must be able to run a harmless tool at all
+    (cd / && sandbox-exec -f "$t" /usr/bin/true) 2>/dev/null || die "test profile for $who cannot run tools; results would be vacuous"
+    expect_fail "$t" "$who: list home directory" /bin/ls "$HOME"
+    expect_fail "$t" "$who: list Desktop" /bin/ls "$HOME/Desktop"
+    expect_fail "$t" "$who: read a file in home" /bin/cat "$HOME/.CFUserTextEncoding"
+    expect_fail "$t" "$who: list ssh keys" /bin/ls "$HOME/.ssh"
+    expect_fail "$t" "$who: list external volumes" /bin/ls /Volumes
+    expect_fail "$t" "$who: write to home" /usr/bin/touch "$HOME/.websandbox-canary"
+    expect_fail "$t" "$who: write to golden image" /usr/bin/touch "$IMAGE"
+    expect_fail "$t" "$who: run a shell" /bin/sh -c true
+    expect_fail "$t" "$who: connect to a service on this Mac (loopback)" /usr/bin/nc -z -w 3 127.0.0.1 "$port"
+    expect_fail "$t" "$who: connect to a service on this Mac (LAN address)" /usr/bin/nc -z -w 3 "$lan" "$port"
+    expect_fail "$t" "$who: read the clipboard" /usr/bin/pbpaste
+    expect_fail "$t" "$who: launch an app via LaunchServices" /usr/bin/open -a Calculator
+    if [ $who != gate ]; then
+      expect_fail "$t" "$who: list /Applications" /bin/ls /Applications
+      expect_fail "$t" "$who: reach the internet directly" /usr/bin/curl -s -m 5 http://1.1.1.1/
+      expect_fail "$t" "$who: read the gate's files" /bin/ls "$SESSION/host"
+    fi
+  done
+  rm -f "$HOME/.websandbox-canary"
+  if [ -s "$SESSION/host/canary.hits" ]; then
+    echo "FAIL canary was reached from a seatbelted process"; fails=$((fails+1)); : > "$SESSION/host/canary.hits"
+  fi
+
+  cat > "$SESSION/host/verify-user-data" <<EOF
+#cloud-config
+write_files:
+  - path: /root/probe.py
+    encoding: b64
+    content: $(base64 < "$HERE/guest/probe.py" | tr -d '\n')
+runcmd:
+  - python3 /root/probe.py $lan $port
+power_state:
+  mode: poweroff
+  condition: true
+EOF
+  make_seed "$SESSION/host/verify-user-data" "verify-$(date +%s)"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGE" "$SESSION/vm/disk.qcow2"
+  start_proxy
+  echo "== hostile guest: malformed and malicious input thrown at the host-side code =="
+  mkdir "$SESSION/host/ht"
+  "$PYTHON" -I "$HERE/tests/hostile.py" "$SESSION/host/p.sock" "$PROXY_PID" "$HERE/ctl.py" "$PYTHON" \
+    "$SESSION/host/ht" "$lan" "$port" "$SESSION/host/canary.hits" > "$SESSION/host/hostile.out" 2>&1 || true
+  cat "$SESSION/host/hostile.out"
+  grep -q "^HOSTILE DONE" "$SESSION/host/hostile.out" || { echo "FAIL hostile-input battery did not complete"; fails=$((fails+1)); }
+  fails=$((fails + $(grep -c "^FAIL" "$SESSION/host/hostile.out" || true)))
+  kill -0 "$PROXY_PID" 2>/dev/null || { echo "FAIL the gate died under attack"; fails=$((fails+1)); }
+  rm -rf "$SESSION/host/ht"
+
+  echo "== guest: root inside the VM trying every way out =="
+  ( for i in $(seq 100); do [ -S "$SESSION/vm/qmp.sock" ] && break; sleep 0.1; done
+    "$PYTHON" -I "$HERE/ctl.py" "$DATA" selftest > "$SESSION/host/qmp-test.out" 2>&1 ) &
+  local qmptest=$!
+  run_vm "$BASE" "$SESSION/vm/disk.qcow2" 1 -display none -serial "file:$SESSION/vm/serial.log" -no-reboot \
+    -drive "if=virtio,format=raw,readonly=on,file=$SESSION/vm/seed.iso"
+  wait "$qmptest" 2>/dev/null || true
+  kill "$canary" 2>/dev/null || true
+  grep -a "^PROBE" "$SESSION/vm/serial.log" | tr -d '\r' || true
+  grep -aq "^PROBE DONE" "$SESSION/vm/serial.log" || { echo "FAIL probe did not complete"; fails=$((fails+1)); }
+  fails=$((fails + $(grep -ac "^PROBE FAIL" "$SESSION/vm/serial.log" || true)))
+  if [ -s "$SESSION/host/canary.hits" ]; then
+    echo "FAIL canary listener on the Mac was reached: $(cat "$SESSION/host/canary.hits")"; fails=$((fails+1))
+  else
+    echo "PASS canary listener on the Mac ($lan:$port) saw zero connections"
+  fi
+  echo "== control socket: a hostile QMP client asking QEMU to touch your files =="
+  cat "$SESSION/host/qmp-test.out"
+  grep -q "^QMP DONE" "$SESSION/host/qmp-test.out" || { echo "FAIL control-socket test did not complete"; fails=$((fails+1)); }
+  fails=$((fails + $(grep -c "^FAIL" "$SESSION/host/qmp-test.out" || true)))
+  echo "gate denials logged: $(grep -c DENY "$SESSION/host/proxy.log" || true)"
+  [ "$fails" -eq 0 ] && echo "ALL CHECKS PASSED" || { echo "$fails CHECK(S) FAILED"; exit 1; }
+}
+
+case "${1:-run}" in
+  run)    shift || true; cmd_run "$@" ;;
+  build)  cmd_build ;;
+  update) cmd_update ;;
+  verify) cmd_verify ;;
+  ctl)    shift; trap - EXIT; exec "$PYTHON" -I "$HERE/ctl.py" "$DATA" "$@" ;;
+  *)      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

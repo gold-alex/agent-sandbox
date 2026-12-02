@@ -1,0 +1,26 @@
+[Unit]
+Description=Sandboxed browser kiosk
+After=systemd-user-sessions.service dbus.socket systemd-logind.service getty@tty1.service egress-bridge.service
+Wants=dbus.socket systemd-logind.service
+Conflicts=getty@tty1.service
+# Maintenance boots (build/update/verify) attach a cloud-init disk: no browser then.
+ConditionPathExists=!/dev/disk/by-label/cidata
+ConditionPathExists=!/dev/disk/by-label/CIDATA
+
+[Service]
+User=browser
+PAMName=kiosk
+UtmpIdentifier=tty1
+UtmpMode=user
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+Environment=WLR_RENDERER=pixman
+ExecStart=/usr/bin/cage -- /usr/local/bin/kiosk-browser
+# Closing the browser ends the session: the VM powers off and is thrown away.
+ExecStopPost=+/usr/bin/systemctl poweroff --no-block
+
+[Install]
+WantedBy=graphical.target
