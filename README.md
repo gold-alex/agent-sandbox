@@ -36,7 +36,7 @@ outside `~/.websandbox`.
 git clone <this repository> agent-sandbox
 cd agent-sandbox
 ./websandbox build      # one time, ~6 minutes: downloads Debian 13 and installs Chromium + tooling
-./websandbox verify     # ~2 minutes: attacks the sandbox from every side; must print ALL CHECKS PASSED
+./websandbox verify     # ~3 minutes: attacks the sandbox from every side; must print ALL CHECKS PASSED
 ```
 
 ## Use it yourself
@@ -44,7 +44,7 @@ cd agent-sandbox
 | Command | What you get |
 |---|---|
 | `./websandbox` | Chromium, full screen (cmd-F toggles). Close the browser or quit QEMU to end and wipe the session. |
-| `./websandbox run --window` | The same in a window (View > Zoom To Fit makes it resizable). |
+| `./websandbox run --window` | The same in a resizable window. It opens small: drag a corner to scale it, or press cmd-F for full screen. |
 | `./websandbox update` | Guest OS + browser security updates. Do this weekly. |
 
 Want a shell in the box as well as a browser? Start it with `--steer` and run
@@ -90,6 +90,9 @@ Cannot (on purpose):
 
 - Read or write anything on your Mac. There is no shared folder, no clipboard,
   no drag-and-drop, no file copy in either direction.
+- Get at your credentials: keychains, password managers (Bitwarden, 1Password,
+  …), browser profiles, SSH/GPG keys and agents, cloud tokens. `verify` tries
+  each one that exists on your Mac from inside the jail.
 - Reach your Mac's own services, your LAN, link-local addresses, or
   Tailscale/CGNAT ranges — by IP, by any spelling of the IP, or through DNS.
 - Use anything that is not HTTP(S) through the proxy: no SSH, no ping, no raw
@@ -105,19 +108,27 @@ Cannot (on purpose):
 2. The guest is a QEMU VM on Hypervisor.framework with **no network card and no
    shared anything** — a disk overlay, a display, a keyboard/pointer, and pipes.
 3. The only way out is a small **egress gate** on the host that the pipes lead
-   to. It resolves names itself and only connects to public IPv4 addresses on
-   web ports, checked on the resolved address.
-4. QEMU and the gate — the two host processes that touch guest data — each run
-   inside a macOS sandbox profile: no access to your files, no running programs,
-   and (for QEMU) no network at all.
-5. Steering uses host-rendered screenshots and virtual hardware input; text that
-   comes back from the guest is size-capped, type-checked, stripped of control
-   characters and wrapped in unforgeable markers.
+   to, split in two so neither half is worth attacking: the half that reads the
+   VM's data has no network access at all, and the half that opens connections
+   never sees the VM's data. Connections go only to public IPv4 addresses on web
+   ports, checked on the resolved address.
+4. QEMU, both halves of the gate, and the steering tool each run inside a macOS
+   sandbox profile: no access to your files, no running programs, no view of
+   other processes, no kernel device drivers, no way to load or generate new
+   code, and (for all but the dialer) no network at all. QEMU and the gate are
+   started with no terminal, no environment variables, no inherited files and
+   none of your terminal app's privacy permissions.
+5. Steering uses screenshots encoded on the trusted side from raw pixels, and
+   virtual hardware input; text that comes back from the guest is size-capped,
+   type-checked, stripped of control characters and wrapped in unforgeable
+   markers — and stripped of control characters a second time outside the
+   steering tool's jail.
 
 `./websandbox verify` checks these claims rather than asking you to trust them:
-it runs real tools under the real sandbox profiles, boots the real image and
-attacks from inside as root, throws malformed and malicious input at the host
-code, and abuses the VM's control socket. See [AGENTS.md](AGENTS.md) for the
+it runs real tools under the real sandbox profiles, tries to read every
+credential store and reach every agent socket on your Mac from inside them,
+boots the real image and attacks from inside as root, throws malformed and
+malicious input at the host code, and abuses the VM's control socket. See [AGENTS.md](AGENTS.md) for the
 full list and the security invariants.
 
 ## Honest limits
@@ -131,8 +142,11 @@ full list and the security invariants.
 - It does not make an AI agent immune to being talked into things. Read the
   prompt-injection section of AGENTS.md and give browsing agents as few other
   tools as possible.
-- It has not had an independent security review. Issues and pull requests that
-  break it are very welcome.
+- It has been reviewed adversarially by its authors, not by an outside security
+  firm. Issues and pull requests that break it are very welcome.
+- The window mode's jail is necessarily looser than the headless one (a Mac
+  window has to talk to the window server). For unattended or agent use, prefer
+  `--headless`.
 
 ## Uninstall
 

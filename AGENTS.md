@@ -20,7 +20,7 @@ Read this whole file before using or changing anything here.
 | Command | What it does |
 |---|---|
 | `./websandbox` | Human browsing session, full screen (cmd-F toggles). Builds the image on first use. |
-| `./websandbox run --window` | Same, in a 1:1 window (small on Retina; View > Zoom To Fit makes it resizable). |
+| `./websandbox run --window` | Same, in a resizable window. It opens small: drag a corner to scale it, or press cmd-F for full screen. |
 | `./websandbox run --steer` | Adds the control channel used by `ctl`. Combine with `--window` to watch. |
 | `./websandbox run --headless` | Steerable session with no window at all (implies `--steer`). |
 | `./websandbox ctl <cmd>` | Steer the one running steerable session. `ctl help` lists commands. |
@@ -40,9 +40,12 @@ Assumed hostile: every web page, everything downloaded or installed, the browser
 every process in the guest including root and the guest kernel, and every byte the
 guest sends to the host.
 
-Protected: files on this Mac, services listening on this Mac (loopback or any
-interface), other devices on the LAN, Tailscale peers, the clipboard, and the
-ability to run programs on this Mac.
+Protected: files on this Mac — including every credential store (macOS keychains,
+password managers such as Bitwarden and 1Password, browser profiles, SSH/GPG keys
+and their agents, cloud and developer tokens, shell history) — services listening
+on this Mac (loopback or any interface), other devices on the LAN, Tailscale peers,
+the clipboard, the terminal and environment of whoever started the sandbox, other
+processes, and the ability to run programs on this Mac.
 
 Not protected (by design, unfixable from here):
 
@@ -58,22 +61,21 @@ Not protected (by design, unfixable from here):
 ## Architecture
 
 ```
-   Mac (trusted)                                   │  VM (hostile)
-                                                   │
-  websandbox (bash) ── starts & cleans up ──┐      │
-                                            │      │
-  ┌─ seatbelt ───────────────┐   ┌─ seatbelt ──────┼────────────────────────────────┐
-  │ proxy.py  "egress gate"  │   │ QEMU + Hypervisor.framework                      │
-  │  public IPv4 + web ports │◄──┤  32 virtio-serial pipes ◄──► egress-bridge.py    │
-  │  only; everything else   │   │                 │            (127.0.0.1:3128)    │
-  │  refused                 │   │                 │              ▲            ▲    │
-  └──────────┬───────────────┘   │  virtio-gpu / keyboard / tablet│            │    │
-             ▼                   │                 │          Chromium     shell    │
-         internet                │  ctl pipe ◄─────┼──► steer-agent.py ──► commands │
-                                 │  (steer only)   │    (steer only, user "agent")  │
-  ctl.py ── qmp.sock ───────────►│  QMP: screenshot, mouse, keys                    │
-  (your harness calls this)      └─────────────────┼────────────────────────────────┘
-         └─ ctl.sock ──────────► guest agent replies = untrusted text
+   Mac (trusted)                                    │  VM (hostile)
+                                                    │
+  websandbox (bash) ── starts & cleans up           │
+                                                    │
+  ┌─ jail ─────────┐  ┌─ jail: NO network ┐  ┌─ jail: NO network ──────────────────────┐
+  │ dialer.py      │  │ proxy.py  "gate"  │  │ QEMU + Hypervisor.framework             │
+  │ policy: public │◄─┤ relays VM bytes   │◄─┤ 32 virtio-serial pipes ◄► egress-bridge │
+  │ IPv4, web ports│  │ asks for sockets  │  │               │           (127.0.0.1:3128)
+  │ sees "host port"  │ never connects    │  │ virtio-gpu / keyboard / tablet   ▲   ▲  │
+  │ lines only     ├─►│ (gets connected   │  │               │             Chromium shell
+  └───────┬────────┘  │  sockets back)    │  │ ctl pipe ◄────┼──► steer-agent.py ──► commands
+          ▼           └───────────────────┘  │ (steer only)  │    (steer only, user "agent")
+      internet                               │ QMP: screen dump, mouse, keys           │
+                                             └───────────────┼─────────────────────────┘
+  ctl.py ── qmp.sock / ctl.sock ────────────► (your harness calls this; guest replies = untrusted text)
 ```
 
 ### The boundaries, outermost last
@@ -86,36 +88,84 @@ Not protected (by design, unfixable from here):
    number source, and virtio-serial pipes. There is **no network card, no shared
    folder, no clipboard channel, no USB, no audio, no serial console, no guest
    agent with host privileges**. `-nodefaults` is set so QEMU adds nothing itself.
-3. **The egress gate (`proxy.py`).** With no network card, the guest's only route
-   to anything is a pool of 32 pipes that QEMU connects to the gate's unix socket.
-   The guest-side `egress-bridge.py` presents them as an HTTP proxy on guest
-   loopback. For each connection the gate resolves the name **on the host**,
-   requires every resolved address to be public IPv4 (not private, loopback,
-   link-local, CGNAT/Tailscale, multicast, reserved, or any address assigned to
-   this Mac), requires the port to be 80/443/8080/8443, and connects to the checked
-   literal IP (so DNS rebinding cannot swap targets). IPv6 is refused entirely.
-4. **Seatbelts on the two host processes that touch guest data.** Both run under
-   `sandbox-exec` profiles generated per session (`seatbelt_qemu`,
-   `seatbelt_proxy` in `websandbox`):
-   - QEMU: may read only system libraries, its own Homebrew files, the image and
-     `SESSION/vm`; may write only `SESSION/vm`; **no network of any kind** (only
-     unix sockets: out to the gate, in on its own control sockets); cannot fork or
-     exec anything; cannot use LaunchServices, AppleEvents, the clipboard, camera,
-     microphone or raw HID devices. **Headless sessions are stricter still:** no
-     Mach services beyond logging/notification/directory lookups (so no window
-     server, no screen capture) and no device drivers (`iokit-open`) at all.
-     Windowed sessions must talk to the window server to draw, so that part of
-     the profile stays open there — prefer `--headless` for agent work.
-   - Gate: deny-by-default profile with an explicit allowlist (no stock Apple
-     profile imported). May read only system libraries, the Python runtime and
-     `SESSION/host`; cannot write files, cannot exec or fork, cannot connect to
-     this Mac's own addresses; may connect out to the internet and to the DNS
-     resolver socket.
+3. **The egress gate and its dialer (`proxy.py`, `dialer.py`).** With no network
+   card, the guest's only route to anything is a pool of 32 pipes that QEMU
+   connects to the gate's unix socket. The guest-side `egress-bridge.py` presents
+   them as an HTTP proxy on guest loopback. The work is split between two
+   processes so that neither is worth taking over:
+   - The **gate** reads every byte the VM sends — and has **no network access at
+     all**. The macOS sandbox refuses it the internet, the LAN, this Mac and even
+     DNS. To reach a web server it sends the dialer one line, `host port`.
+   - The **dialer** never sees VM data. It checks the line against a strict
+     pattern, resolves the name **on the host**, requires every resolved address
+     to be public IPv4 (not private, loopback, link-local, CGNAT/Tailscale,
+     multicast, reserved, or any address assigned to this Mac), requires the port
+     to be 80/443/8080/8443, connects to the checked literal IP (so DNS rebinding
+     cannot swap targets), and passes the *already-connected* socket back to the
+     gate. IPv6 is refused entirely. Before handing a socket over it asks the
+     kernel where that connection really ended and checks the answer a second
+     time with separately written code (`confirm_public`), so one mistake in the
+     policy, the resolver or a library is not enough. The sandbox additionally
+     limits the dialer to outbound TCP on those four ports and never to this Mac.
+4. **Jails on every host process that touches guest data.** QEMU, the gate and
+   the dialer are each started by `jail.py` under a `sandbox-exec` profile
+   generated per session (`seatbelt_qemu`, `seatbelt_proxy`, `seatbelt_dialer`
+   in `websandbox`). The steering tool `ctl.py` runs under its own profile too
+   (`seatbelt_ctl`; see "Why it is built this way"). Two halves:
+
+   *What they are born with* (`jail.py`). A profile limits what a process can
+   open; it does not take away what it was handed. So each one starts in its own
+   session with **no terminal** (a process that keeps the launcher's terminal can
+   type commands into your shell), stdin from `/dev/null`, output to a log file,
+   **no inherited file descriptors**, **none of the launcher's environment** (it
+   may hold tokens), and with macOS "responsibility" disclaimed, so it does not
+   borrow the privacy permissions (screen recording, accessibility, disk access)
+   of the terminal app that started it.
+
+   *What they may do* (the profiles):
+   - QEMU, headless: deny-by-default. May read system libraries, QEMU and the
+     Homebrew packages it links against (not the rest of Homebrew), the image
+     file and `SESSION/vm`; may write only `SESSION/vm`; **no network of any
+     kind** (only unix sockets: out to the gate, in on its own control sockets);
+     no fork or exec; no view of, or signal to, any other process; no terminal or
+     other device; no preferences; no device drivers; three system services
+     (logging, notifications, directory lookups).
+   - QEMU, windowed: AppKit needs more of the system than can be listed safely,
+     so this variant starts from "allow" and then closes every class of thing
+     that reaches outside the process — the same file, network, exec, process,
+     terminal and preference rules as above — plus an allowlist of ~30 system
+     services (window server, fonts, input methods, Dock). App launching
+     (RunningBoard, the LaunchServices database, AppleEvents), the clipboard and
+     the keychain services are not on it, and **no kernel device driver can be
+     opened at all** — not even the GPU: the window is drawn in software.
+     **Prefer `--headless` for agent work:** it is the stronger jail.
+   - Gate and dialer: deny-by-default with an explicit allowlist (no stock Apple
+     profile imported). May read system libraries, the Python runtime and
+     `SESSION/host`; cannot write files, exec or fork. The gate's only network
+     permission is the unix socket to the dialer. The dialer may reach the DNS
+     resolver socket and connect out over TCP to ports 80/443/8080/8443, never to
+     this Mac's own addresses, and cannot send UDP.
+
+   All of them begin with the same list of *named* denials (`seatbelt_denials`),
+   because `(deny default)` in a version-1 profile silently leaves newer
+   operations allowed (seeing other processes is one). That list also forbids
+   **new native code**: nothing may be generated in memory at run time, and
+   nothing may be loaded as code except from the system and the program's own
+   install. An attacker who takes over one of these processes cannot bring a
+   program of their own, even into a folder the process can write.
 
 So reaching your files requires chaining: (for the browser) a Chromium sandbox
 escape → a guest-kernel-to-QEMU/Hypervisor escape → a macOS sandbox escape. The
-gate is not on that path at all for file access; a gate takeover yields a process
-that can make internet connections and nothing else.
+gate and dialer are not on that path at all.
+
+Reaching your LAN or tailnet requires either a flaw in the dialer's address
+policy (which `verify` attacks with every spelling and DNS trick it knows), or
+taking over **both** helpers in turn: first the gate (which gains nothing: it
+has no network), and then, from there, the dialer, whose entire input is one
+pattern-checked `host port` line. Even then the macOS sandbox holds the dialer
+to TCP on four web ports and keeps it off this Mac. That last step is the one
+thing the sandbox cannot tighten further: it has no way to express "public
+addresses only", so that rule is enforced by the dialer's own code.
 
 ### Users inside the guest
 
@@ -132,25 +182,30 @@ VM boundary; keeping `browser` without it preserves one more layer for the brows
 
 `~/.websandbox/run/s.XXXXXX/` (mode 0700, deleted on exit):
 
-- `host/` — gate socket `p.sock`, generated seatbelt profiles, `proxy.log` (only
-  refused destinations are logged, capped at 2000 lines; allowed sites are not
-  recorded). QEMU cannot read or write this directory.
+- `host/` — gate socket `p.sock`, dialer socket `d.sock`, generated profiles,
+  `qemu.log` (QEMU's output; the launcher shows a sanitized tail if QEMU fails),
+  `dialer.log` (only refused destinations are logged, capped at 2000 lines;
+  allowed sites are not recorded). QEMU cannot read or write this directory.
 - `vm/` — overlay disk, QEMU temp files, and in steer mode `qmp.sock` and
   `ctl.sock`. This is the only place QEMU can write.
 - `pid` — launcher PID; stale sessions are swept on the next start.
 
 `~/.websandbox/base/disk.qcow2` is the golden image (mode 0444, never opened
-writable during browsing). `base/last-provision.log` is the serial log of the last
-build/update.
+writable during browsing; the only file under `base/` that QEMU may read).
+`~/.websandbox/last-provision.log` is the guest console of the last build/update,
+reduced to printable text.
 
 ### Files in this folder
 
 | File | Runs on | Role |
 |---|---|---|
 | `websandbox` | Mac | Launcher: sessions, seatbelt profiles, QEMU arguments, build/update/verify. |
-| `proxy.py` | Mac (seatbelted) | Egress gate. The only code that turns guest bytes into network connections. |
-| `ctl.py` | Mac (not sandboxed; trusted input only) | Steering client. Parses guest replies defensively. |
+| `jail.py` | Mac | Starts QEMU, the gate and the dialer with no terminal, environment, open files or borrowed permissions, then applies the profile. |
+| `proxy.py` | Mac (jailed, no network) | Egress gate. Parses and relays what the VM sends; cannot open a connection itself. |
+| `dialer.py` | Mac (jailed) | The destination policy. The only code that opens network connections; never sees VM data. |
+| `ctl.py` | Mac (jailed, no network) | Steering client. Parses guest replies defensively; run only through `./websandbox ctl`. |
 | `tests/hostile.py` | Mac | Attack battery against `proxy.py` and `ctl.py`, run by `verify`. |
+| `tests/escape.py` | Mac | Escape attempts from inside each jail (terminal, processes, credential stores, keychain), run by `verify`. |
 | `guest/user-data` | VM | cloud-init recipe that provisions/updates the image (packages live here). |
 | `guest/egress-bridge.py` | VM | Loopback HTTP proxy ↔ virtio-serial pipes. |
 | `guest/steer-agent.py` | VM | Executes `goto`/`text`/`info`/`insert`/`exec` requests. |
@@ -161,7 +216,14 @@ Wire format on each egress pipe (both directions): `[u32 big-endian length][payl
 length 0 = "this side is done with the current connection". Max frame 64 KiB.
 Each side sends exactly one zero-length frame per connection; the pipe is reusable
 once both have. The guest kernel accepts 7 ports per virtio-serial device, so the
-33 pipes are spread over 5 devices.
+32 egress pipes (plus the control pipe in steer sessions) are spread over 5 devices.
+
+The dialer accepts a destination only as a canonical dotted IPv4 address or a
+multi-label DNS name. Single-label names, local-only suffixes (`.local`, `.lan`,
+`.internal`, `.home.arpa`, …) and alternative spellings of an address are refused
+before any lookup, and a name that does not resolve gets the same answer as one
+that is refused, so the guest cannot use the gate to discover what exists on the
+Mac's network.
 
 ## Steering from a harness
 
@@ -196,6 +258,8 @@ Browser:
 - `type` sends real key presses for US-keyboard ASCII and falls back to the guest
   agent's text insertion for anything else (accents, CJK, emoji).
 - `goto` accepts only `http://` / `https://` (bare hostnames get `https://`).
+- `screenshot` writes only to a name ending in `.png`, and replaces a link rather
+  than following it: it cannot be talked into overwriting some other file.
 - Look before you click: take a screenshot, find the target, then click it.
 
 Commands (`exec`):
@@ -223,22 +287,34 @@ Commands (`exec`):
 General:
 
 - Commands are serialized per session; failures print a one-line reason on stderr
-  and exit non-zero. Only one steerable session may run at a time.
+  and exit non-zero. If that reason came from inside the VM it is one line,
+  quoted, and marked `(untrusted text)` — treat it like any other sandbox output.
+  Only one steerable session may run at a time.
 - There is deliberately **no** file upload/download to the Mac, no clipboard, no
   JavaScript-eval command, and no raw DevTools access from the host.
 
 ### Why it is built this way
 
-- **Screenshots are produced by QEMU on the host** from the raw framebuffer
-  (`screendump`). The guest supplies pixels, never an image file, so there is no
-  hostile PNG for your tools to decode. Mouse and keyboard are injected as
-  virtual hardware events. Neither needs anything inside the guest to cooperate.
+- **Screenshots are built on the trusted side.** QEMU dumps the raw framebuffer
+  in the simplest format there is (a three-line header and pixels); `ctl.py`
+  checks it to the byte and encodes the PNG itself. No image file produced by
+  the guest — or by QEMU, should it ever be taken over — reaches your tools.
+  Mouse and keyboard are injected as virtual hardware events. Neither needs
+  anything inside the guest to cooperate.
 - **`text` / `info` / `exec` replies come from inside the guest and are treated as
   hostile.** `ctl.py` caps the size (4 MiB raw, 200 000 characters per field),
   parses JSON only, matches a per-request nonce (stale or forged replies are
   skipped), keeps only known fields with type checks, and strips control, format
-  (bidi/zero-width), surrogate and private-use characters so nothing can drive a
-  terminal or hide text.
+  (bidi/zero-width), surrogate, private-use and other invisible characters so
+  nothing can drive a terminal or hide text. Every wait has an overall deadline.
+- **The steering tool is jailed as well.** `./websandbox ctl` finds the session
+  and resolves the screenshot path out in the launcher, then runs `ctl.py` under
+  a profile that allows that session's two control sockets, QEMU's screen dumps,
+  and the one screenshot file asked for: no network, no other files, no
+  programs, no environment, no inherited open files. Its output then passes
+  through a filter *outside* the jail that drops every control character, so
+  even a `ctl.py` that had been taken over by a malicious reply could not send
+  escape codes to your terminal or read anything on the Mac.
 - **The control socket (QMP) is powerful but boxed.** Anyone who can open
   `vm/qmp.sock` controls the VM — but QEMU's seatbelt still applies, so even a
   malicious QMP client cannot make QEMU read `~`, write outside `SESSION/vm`, or
@@ -303,24 +379,48 @@ safe. Changing any of them needs an explicit decision from the owner, and
 2. **No host↔guest sharing.** No `virtfs`/9p/virtiofs, no clipboard or SPICE
    agent, no USB passthrough, no audio input, no QEMU guest agent, no extra disks
    pointing at host paths, no file-copy command. Keep `-nodefaults`.
-3. **The gate's destination policy** (`allowed()`, `dial()`, `ALLOWED_PORTS` in
-   `proxy.py`): public IPv4 only, checked on the resolved address, connect to the
-   checked literal. Do not add IPv6, hostname allow-lists that skip the IP check,
-   or private ranges "for convenience". To let the sandbox reach a LAN service,
-   the answer is no.
-4. **Both seatbelts stay on** and the launcher keeps failing closed when
-   `sandbox-exec` is unavailable. QEMU keeps `(deny network*)`, `(deny process-fork)`
-   and `(deny process-exec*)`; the gate stays `(deny default)` without importing
-   stock profiles (Apple's `bsd.sb` silently re-allows files and overrides later
-   denies); neither gains read access under `/Users` or `/Volumes` beyond
-   `~/.websandbox/base` and the session directory.
+3. **The destination policy** (`allowed()`, `checked_host()`, `dial()`,
+   `ALLOWED_PORTS`, `NOT_PUBLIC` in `dialer.py`): public IPv4 only, checked on
+   the resolved address, connect to the checked literal. Do not add IPv6,
+   hostname allow-lists that skip the IP check, or private ranges "for
+   convenience". To let the sandbox reach a LAN service, the answer is no.
+   **Keep the split:** the gate never gets network permission (no `remote ip`
+   or `remote tcp` rule in `seatbelt_proxy`, no DNS socket), the dialer never
+   reads VM data (its whole input stays one `host port` line), and connections
+   keep travelling from dialer to gate as passed sockets.
+4. **Every jail stays on** and the launcher keeps failing closed when
+   `sandbox-exec` is unavailable.
+   - QEMU, the gate and the dialer are started only through `jail.py` (`jailed`
+     in the launcher). Never start them directly from the shell, give them the
+     terminal, or pass the environment through. `ctl.py` is run only by
+     `cmd_ctl` in the launcher: under `seatbelt_ctl`, with an empty environment,
+     and with its output passed through the control-character filter.
+   - Every profile keeps the `seatbelt_denials` block. The headless QEMU profile
+     and the gate stay `(deny default)`; none imports a stock Apple profile
+     (`bsd.sb` silently re-allows files and overrides later denies).
+   - No jailed process gains read access under `/Users` or `/Volumes` beyond the
+     image file, the session directory and (for `ctl.py`) its own script and the
+     one screenshot path, nor to `/dev` beyond the five harmless devices listed.
+   - The `(deny dynamic-code-generation)` and `(deny file-map-executable)` rules
+     stay, and code may only be mapped from the system, QEMU's own packages, or
+     the Python runtime — never from the session folder or any writable place.
+   - No profile gains `iokit-open`. Window mode works without any device driver;
+     if a future QEMU needs one, name that single driver class, never a blanket
+     allow.
+   - The windowed profile's service allowlist never gains `com.apple.runningboard`,
+     `com.apple.lsd.*`, `com.apple.coreservices.appleevents`, the pasteboard, or
+     the keychain/TCC services. `(deny lsopen)` alone does **not** stop a process
+     from launching apps; the missing services do.
 5. **The golden image is read-only while in use**; sessions always run on an
    overlay that is deleted. Do not add persistent profiles or a persistent
    downloads folder on the host.
 6. **`ctl.py` never executes, evals, opens, or writes-to-a-guest-chosen-path
-   anything derived from guest output**, and keeps the size caps, nonce check,
-   type checks, character filtering and `O_NOFOLLOW`. Do not add a command that
-   returns guest-produced files (PDFs, downloads, guest-encoded images).
+   anything derived from guest output**, and keeps the size caps, deadlines,
+   nonce check, type checks, character filtering, `O_NOFOLLOW` and the
+   real-socket check. Guest text never appears outside an untrusted block except
+   as one quoted, labelled line. Screenshots stay "raw pixels in, PNG encoded
+   here". Do not add a command that returns guest-produced files (PDFs,
+   downloads, guest-encoded images).
 7. **Guest-to-host channels are exactly three**: egress pipes (to the gate),
    the ctl pipe (to `ctl.py`), and the framebuffer. Do not add a fourth.
 8. **Steering is opt-in.** Plain `websandbox` must keep having no control sockets,
@@ -328,25 +428,57 @@ safe. Changing any of them needs an explicit decision from the owner, and
 
 ## Verifying
 
-`./websandbox verify` (about two minutes) runs four groups of checks and exits
+`./websandbox verify` (about three minutes) runs these groups of checks and exits
 non-zero if any fails:
 
-- **Host seatbelts** — runs real tools under the exact QEMU (windowed and
-  headless variants) and gate profiles and
-  confirms they cannot list or read `~`, `~/Desktop`, `~/.ssh`, `/Volumes`, write
-  to `~` or the image, run a shell, connect to a canary service on this Mac via
-  loopback or the LAN address, read the clipboard, or launch an app. A control
-  run first proves the instrumented profile can execute tools at all, so the
-  denials are not vacuous.
+- **Host jails** — for each of the five profiles (QEMU windowed, QEMU headless,
+  gate, dialer, steering tool) runs real tools inside the exact profile and
+  confirms they cannot:
+  list or read `~`, `~/Desktop`, `~/.ssh`, `/Volumes`; write to `~` or the image;
+  run a shell; connect to a canary service on this Mac via loopback or the LAN
+  address; read the clipboard; read another app's preferences; get launchd to
+  run a program; launch an app (by name, by bundle id, by opening a script
+  written into the session folder, or by AppleScript — judged by what actually
+  started). QEMU, the gate and the steering tool must also fail to reach the internet, look up a
+  name, or connect to **another device on the LAN** (the router, on every port
+  it is first shown to answer on from outside the jail); the dialer must fail on
+  non-web ports and UDP. A control run first proves the instrumented profile can
+  execute tools at all, so the denials are not vacuous.
+- **Inherited access** (`tests/escape.py profile`) — hands a jailed process the
+  worst case on purpose (the launcher's terminal as its controlling terminal)
+  and confirms the profile alone still stops it typing into that terminal,
+  opening any other terminal, listing processes, reading another process's
+  arguments and environment, or signalling anything. It also confirms the
+  process cannot create machine code in memory, cannot load a (validly signed)
+  library placed in a folder it can read or write, and cannot open a kernel
+  device driver — each shown to be possible outside the jail first.
+- **Credential stores** (`tests/escape.py secrets`) — finds the stores that exist
+  on this Mac (keychain files, Bitwarden/1Password/other password managers,
+  Chrome/Firefox/Safari/Brave/Arc profiles, SSH and GPG keys, cloud and developer
+  tokens, wallets, shell history, mail/messages) and every agent socket
+  (ssh-agent, gpg-agent, password-manager and Docker sockets), then tries to read
+  or connect to each from inside the jail. The same probe is run outside the jail
+  first, so a pass means "readable out here, unreachable in there". It also
+  plants a canary password in the login keychain, proves it can be fetched from
+  outside, and confirms it cannot be fetched, listed or dumped from inside.
+  Only counts are printed, never paths.
+- **Launch path** (`tests/escape.py launch`) — starts a process through `jail.py`
+  from a shell that has a terminal, a secret in its environment and a stray open
+  file, and confirms it arrives with none of them and answers for its own
+  privacy permissions.
 - **Hostile guest input** (`tests/hostile.py`) — plays a compromised VM against
   the host code. Gate: ~35 spellings of loopback/LAN/private addresses (decimal,
   hex, octal, IPv4-mapped IPv6, `user@host` tricks, public DNS names that resolve
   to private IPs), URL-parsing tricks, non-web ports, malformed requests,
   oversized frames, unbounded headers, a 128 MB flood (memory must stay flat),
-  rapid connection churn and a connection flood. Steering client: terminal
+  rapid connection churn and a connection flood; local-only and unresolvable
+  names must be indistinguishable from a refusal. Steering client: terminal
   escapes and bidi/invisible characters, forged end-markers, oversized replies,
-  JSON bombs, wrong request ids, wrong field types, injected exit codes, non-web
-  URL schemes, and fake/oversized/symlinked "screenshots".
+  JSON bombs, wrong request ids, wrong field types, injected exit codes,
+  instructions smuggled into error text, non-web URL schemes, and screen dumps
+  that are really a PNG, a script, mis-sized, oversized, a symlink or a pipe;
+  the screenshot output cannot be aimed at a non-`.png` file or through a link,
+  and a control socket swapped for a link to another service is not followed.
 - **Guest** — boots the real image, and as root inside it confirms there is no
   network interface, no route to the Mac or the internet except the gate, that
   the gate refuses the Mac's LAN address, loopback, `localhost`, link-local,
@@ -369,15 +501,20 @@ device emulation, or the macOS sandbox. Those are the residual risk.
   the image, re-applies `guest/user-data` and runs `apt full-upgrade` through the
   gate, and swaps the copy in only if provisioning reports success. A browser
   sandbox with a stale browser is weak; do this weekly.
-- **Build/update failed:** read `~/.websandbox/base/last-provision.log` (guest
-  serial console). The previous image is left untouched on failure. The first
+- **Build/update failed:** read `~/.websandbox/last-provision.log` (guest
+  console). The previous image is left untouched on failure, and an update only
+  counts as successful if every package step succeeded. The first
   boot of a fresh build pauses ~2 minutes on a network wait (there is no network
   card); provisioning then disables that wait.
-- **QEMU exits immediately:** run the launcher from a terminal and read stderr.
-  "Operation not permitted" means the seatbelt blocked something QEMU newly needs
-  (typically after a QEMU or macOS upgrade). Add the narrowest possible rule —
-  never `(allow file-read*)` or `(allow network*)` wholesale — and re-run `verify`.
-- **A site or tool cannot connect:** check `SESSION/host/proxy.log` for a `DENY`
+- **QEMU exits immediately:** the launcher prints the end of QEMU's log.
+  "Operation not permitted" means the jail blocked something QEMU newly needs
+  (typically after a QEMU or macOS upgrade). For a refused system service, the
+  name is in the system log: `log show --last 2m --predicate 'process ==
+  "launchd" AND eventMessage CONTAINS "denied lookup"'`. Add the narrowest
+  possible rule — never `(allow file-read*)`, `(allow network*)` or
+  `(allow mach-lookup)` wholesale, and never anything invariant 4 names — and
+  re-run `verify`.
+- **A site or tool cannot connect:** check `SESSION/host/dialer.log` for a `DENY`
   line. If the destination is private, on a non-web port, or IPv6-only, that is
   the gate working as intended.
 - **`ctl` says no steerable session:** the session was started without
@@ -398,5 +535,15 @@ device emulation, or the macOS sandbox. Those are the residual risk.
 - `sandbox-exec` is a deprecated-but-functional Apple interface. If a future
   macOS removes it the launcher fails closed (nothing starts) rather than running
   unsandboxed.
+- A windowed session is a normal Mac app window: the jail there is tighter than
+  an ordinary app's, but looser than the headless one. Like any app it can see
+  which other apps have windows open (not their contents).
+- The dialer's "public addresses only" rule cannot see through unusual routing: a
+  VPN that routes *public* IP ranges to internal services, or a router that
+  forwards its own public address back inside, makes those reachable.
+- A hostile guest (or QEMU) can fill the disk through its own session folder; the
+  session is deleted when it ends.
+- The Debian base image is authenticated by HTTPS to cloud.debian.org and its
+  published checksum, not by a separate signature.
 - "Cannot reach the Mac" is as strong as Hypervisor.framework plus the macOS
   sandbox. No sandbox is unconditional; keep macOS and QEMU updated.

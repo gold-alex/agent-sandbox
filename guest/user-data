@@ -66,6 +66,21 @@ write_files:
     permissions: '0440'
     content: |
       Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"
+  - path: /etc/sysctl.d/90-websandbox.conf
+    content: |
+      # Fewer ways from a compromised browser to guest root (one more layer before the VM boundary).
+      kernel.unprivileged_bpf_disabled = 1
+      net.core.bpf_jit_harden = 2
+      kernel.io_uring_disabled = 2
+      kernel.kexec_load_disabled = 1
+      kernel.dmesg_restrict = 1
+      kernel.kptr_restrict = 2
+      kernel.perf_event_paranoid = 3
+      kernel.yama.ptrace_scope = 1
+      vm.unprivileged_userfaultfd = 0
+      dev.tty.ldisc_autoload = 0
+      fs.protected_fifos = 2
+      fs.protected_regular = 2
   - path: /etc/pam.d/kiosk
     content: |
       auth     required pam_unix.so nullok
@@ -104,15 +119,16 @@ runcmd:
   - for i in $(seq 60); do python3 -c "import socket; socket.create_connection(('127.0.0.1', 3128), 1)" 2>/dev/null && break; sleep 0.5; done
   - (id egress; ls -lL /dev/virtio-ports/ | head -4; systemctl is-active egress-bridge.service; journalctl -u egress-bridge.service -n 12 --no-pager -o cat) > /dev/ttyAMA0 2>&1
   - systemctl mask systemd-networkd-wait-online.service
-  - apt-get update
-  - DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade
-  - DEBIAN_FRONTEND=noninteractive apt-get -y install chromium chromium-sandbox cage wlr-randr libpam-systemd dbus-user-session python3-websocket curl wget git jq unzip zip python3-pip python3-venv nodejs npm build-essential fonts-liberation fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk
+  # One chain: the success marker at the end exists only if every apt step succeeded.
+  - rm -f /run/websandbox-apt-ok
+  - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade && DEBIAN_FRONTEND=noninteractive apt-get -y install chromium chromium-sandbox cage wlr-randr libpam-systemd dbus-user-session python3-websocket curl wget git jq unzip zip python3-pip python3-venv nodejs npm build-essential fonts-liberation fonts-noto-core fonts-noto-color-emoji fonts-noto-cjk && touch /run/websandbox-apt-ok
   - DEBIAN_FRONTEND=noninteractive apt-get -y purge openssh-server
   - DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge
   - apt-get clean
   - systemctl set-default graphical.target
   - systemctl mask serial-getty@ttyAMA0.service getty@tty2.service getty@tty3.service getty@tty4.service getty@tty5.service getty@tty6.service
-  - test -x /usr/bin/chromium && test -x /usr/bin/cage && python3 -c "import websocket" && command -v git curl node npm pip3 gcc wlr-randr >/dev/null && id agent >/dev/null && echo "WEBSANDBOX_PROVISION_OK $(chromium --version)" > /dev/ttyAMA0
+  - sysctl --system >/dev/null
+  - test -e /run/websandbox-apt-ok && test -x /usr/bin/chromium && test -x /usr/bin/cage && python3 -c "import websocket" && command -v git curl node npm pip3 gcc wlr-randr >/dev/null && id agent >/dev/null && echo "WEBSANDBOX_PROVISION_OK @TOKEN@ $(chromium --version)" > /dev/ttyAMA0
 power_state:
   mode: poweroff
   condition: true

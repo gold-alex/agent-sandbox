@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Egress gate for the websandbox VM (runs on the Mac, under a seatbelt).
+"""Egress gate for the websandbox VM (runs on the Mac, in a jail with NO network access).
 
 The VM has no network card. Its only way out is a fixed pool of virtio-serial
 ports; QEMU connects each one to this process's unix socket. A small bridge in
@@ -10,26 +10,32 @@ the guest carries one HTTP-proxy connection at a time over each port, framed as
 Each side sends exactly one zero-length frame per connection; the port is free
 again once both have. Everything the guest sends is hostile input: frames are
 size-capped, buffered with backpressure, and the only thing ever done with them
-is "open a TCP connection to a PUBLIC IPv4 address on a web port and relay".
-Loopback, this Mac's own addresses, the LAN, Tailscale/CGNAT, link-local and
-all of IPv6 are refused, by resolved IP, so DNS tricks do not help.
+is "relay to a web server".
+
+This process cannot open that connection itself. The macOS sandbox refuses it
+every network connection, so that taking it over gains an attacker nothing on
+the network. It asks dialer.py (a separate process that never sees guest data)
+for a connection to host:port; the dialer applies the destination policy —
+public IPv4 on a web port only — and passes back an already-connected socket.
 """
+import array
 import asyncio
-import ipaddress
+import concurrent.futures
 import socket
 import struct
 import sys
 from urllib.parse import urlsplit
 
-ALLOWED_PORTS = {80, 443, 8080, 8443}
-CONNECT_TIMEOUT = 20
 HEADER_LIMIT = 64 * 1024
 MAX_FRAME = 64 * 1024
 QUEUE_FRAMES = 16          # per-connection buffer before the guest is made to wait
+MAX_PIPES = 64             # QEMU opens 32; anything far beyond that is not the launcher's QEMU
+DIAL_TIMEOUT = 90          # the dialer's own limits are shorter; this only bounds a stuck request
 EOF = b"\0\0\0\0"
+DIALER = None              # path of the dialer's unix socket (argv[2])
+POOL = concurrent.futures.ThreadPoolExecutor(MAX_PIPES)
 
-
-LOG_LINES = 2000           # the guest chooses what gets refused; do not let it fill the disk
+LOG_LINES = 2000           # the guest chooses what gets logged; do not let it fill the disk
 _logged = 0
 
 
@@ -42,48 +48,54 @@ def log(msg):
         print("(further log lines suppressed)", file=sys.stderr, flush=True)
 
 
-def is_local_address(ip):
-    """True if ip is assigned to an interface on this Mac."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind((ip, 0))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-def allowed(ip_str):
-    ip = ipaddress.ip_address(ip_str)
-    if ip.version != 4:
-        return False
-    if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-            or ip.is_reserved or ip.is_unspecified or not ip.is_global):
-        return False
-    return not is_local_address(ip_str)
-
-
 class Denied(Exception):
     pass
 
 
-async def dial(host, port):
-    if port not in ALLOWED_PORTS:
-        raise Denied("port not allowed")
-    loop = asyncio.get_running_loop()
+def ask_dialer(host, port):
+    """Blocking (runs in a worker thread): -> a connected TCP socket, or raises Denied / OSError."""
+    if not (0 < len(host) <= 255 and all(0x21 <= ord(c) <= 0x7e for c in host)) or not 0 <= port <= 99999:
+        raise Denied()                           # could not even be written as a request line
+    fds = array.array("i")
+    c = socket.socket(socket.AF_UNIX)
     try:
-        infos = await loop.getaddrinfo(host, port, family=socket.AF_INET,
-                                       type=socket.SOCK_STREAM)
-    except OSError:
-        raise OSError("dns failure")
-    ips = sorted({i[4][0] for i in infos})
-    # Every address the name resolves to must be public, and we connect to the
-    # checked literal IP, so DNS rebinding cannot swap in a private address.
-    if not ips or not all(allowed(ip) for ip in ips):
-        raise Denied("non-public destination")
-    return await asyncio.wait_for(asyncio.open_connection(ips[0], port),
-                                  CONNECT_TIMEOUT)
+        c.settimeout(DIAL_TIMEOUT)
+        c.connect(DIALER)
+        c.sendall(("%s %d\n" % (host, port)).encode("ascii"))
+        answer, ancillary, _, _ = c.recvmsg(1, socket.CMSG_SPACE(4 * fds.itemsize))
+        for level, kind, data in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+    finally:
+        c.close()
+    if answer == b"K" and len(fds) == 1:
+        s = socket.socket(fileno=fds[0])
+        if s.type == socket.SOCK_STREAM:
+            return s
+        s.close()
+    else:
+        for fd in fds:
+            socket.socket(fileno=fd).close()
+    if answer == b"D":
+        raise Denied()
+    raise OSError("unreachable")
+
+
+def _discard(future):
+    try:
+        future.result().close()
+    except Exception:
+        pass
+
+
+async def dial(host, port):
+    future = asyncio.get_running_loop().run_in_executor(POOL, ask_dialer, host, port)
+    try:
+        sock = await asyncio.shield(future)
+    except asyncio.CancelledError:
+        future.add_done_callback(_discard)       # nobody is waiting any more: do not leak the socket
+        raise
+    return await asyncio.open_connection(sock=sock)
 
 
 class Session:
@@ -184,8 +196,9 @@ async def handle(sess):
             return
         try:
             up_reader, up_writer = await dial(host, port)
-        except Denied as e:
-            log("DENY %s:%s (%s)" % (ascii(host)[:120], port, e))
+        except Denied:
+            # Refused by the dialer's policy, or the name does not exist: one answer for both,
+            # because "does this name exist on the Mac's network?" is not the guest's to ask.
             await sess.reply(403, "Forbidden by websandbox")
             return
         except Exception:
@@ -220,9 +233,14 @@ async def handle(sess):
     finally:
         for t in tasks:
             t.cancel()
+        for t in tasks:                  # collect results so nothing is reported (or logged) later
+            try:
+                await t
+            except BaseException:
+                pass
         if up_writer is not None:
             try:
-                up_writer.close()
+                up_writer.transport.abort()      # drop now; do not linger on unsent data
             except Exception:
                 pass
         sess.finish()
@@ -230,7 +248,12 @@ async def handle(sess):
 
 async def serve_port(reader, writer):
     """One virtio-serial port: a sequence of framed connections, one at a time."""
+    global _pipes
     sess = task = None
+    if _pipes >= MAX_PIPES:
+        writer.close()
+        return
+    _pipes += 1
     try:
         while True:
             (n,) = struct.unpack(">I", await reader.readexactly(4))
@@ -259,6 +282,7 @@ async def serve_port(reader, writer):
     except (asyncio.IncompleteReadError, ConnectionError, OSError):
         pass
     finally:
+        _pipes -= 1
         if task is not None:
             task.cancel()
         try:
@@ -267,11 +291,18 @@ async def serve_port(reader, writer):
             pass
 
 
+_pipes = 0
+
+
 async def main(path):
+    # Whatever goes wrong inside a relay is the guest's doing: it must not be able to make
+    # this process write an unbounded log. Only log() (capped) ever writes.
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
     server = await asyncio.start_unix_server(serve_port, path=path)
     async with server:
         await server.serve_forever()
 
 
 if __name__ == "__main__":
+    DIALER = sys.argv[2]
     asyncio.run(main(sys.argv[1]))

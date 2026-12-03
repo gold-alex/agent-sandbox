@@ -4,32 +4,43 @@
 Two channels, both unix sockets inside the session directory (mode 0700):
 
   qmp.sock  QEMU's control socket. Used for what the *hardware* does: screenshots
-            (QEMU encodes the PNG on the host from raw guest pixels), mouse and
-            keyboard events. Needs no cooperation from the guest.
+            (QEMU dumps raw pixels; the PNG is encoded here, so no image file that
+            QEMU or the guest produced ever reaches the caller), mouse and keyboard
+            events. Needs no cooperation from the guest.
   ctl.sock  A pipe to a small agent inside the guest. Used for goto / text / info
             and for typing non-ASCII text. Its replies are HOSTILE INPUT: they are
             size-capped, parsed as JSON only, reduced to plain strings, stripped of
             control characters, and printed inside a nonce-delimited block.
 
 Nothing here ever executes, evaluates, or opens anything that came from the guest.
+
+The launcher finds the session and runs this file inside its own jail (seatbelt_ctl):
+no network, no programs, no files beyond the session's sockets and the one screenshot
+it was asked to write. argv[1] is the session directory.
 """
 import fcntl
-import glob
 import json
 import os
 import re
 import secrets
 import socket
+import stat
 import struct
 import sys
 import time
 import unicodedata
+import zlib
 from urllib.parse import urlsplit
 
-DATA = sys.argv[1]
+SESSION = sys.argv[1]
 MAX_REPLY = 4 * 1024 * 1024
-MAX_PNG = 32 * 1024 * 1024
+MAX_SIDE = 8192                 # largest screen dimension accepted from a screen dump
+MAX_DUMP = 64 * 1024 * 1024
 MAX_TEXT = 200000
+# Invisible or layout-altering characters that the category filter in clean() does not
+# cover: fillers, blank braille, line/paragraph separators, variation selectors.
+INVISIBLE = set(map(chr, [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2028, 0x2029, 0x2800,
+                          0x3164, 0xFFA0] + list(range(0xFE00, 0xFE10)) + list(range(0xE0100, 0xE01F0))))
 
 USAGE = """usage: websandbox ctl <command>
 
@@ -59,38 +70,33 @@ def die(msg):
     sys.exit(1)
 
 
-def find_session(required=True):
-    live = []
-    for d in glob.glob(os.path.join(DATA, "run", "s.*")):
-        try:
-            os.kill(int(open(os.path.join(d, "pid")).read()), 0)
-        except (OSError, ValueError):
-            continue
-        if os.path.exists(os.path.join(d, "vm", "qmp.sock")):
-            live.append(d)
-    if not live:
-        if not required:
-            return None
-        die("no steerable session is running (start one: websandbox run --steer  or  --headless)")
-    if len(live) > 1:
-        die("more than one steerable session is running")
-    return live[0]
-
-
 def clean(value, limit):
     """Reduce a guest-supplied value to harmless printable text."""
     if not isinstance(value, str):
         return ""
     value = value[:limit]
-    return "".join(c for c in value
-                   if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
+    return "".join(c for c in value if c in "\n\t" or (
+        c not in INVISIBLE and unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn")))
+
+
+def one_line(value, limit):
+    return " ".join(clean(value, limit).split())
+
+
+def connect(path, timeout):
+    """Connect to a control socket in the session's vm/ directory. QEMU can write there,
+    so insist on a real socket: never follow a link it planted to some other service."""
+    if not stat.S_ISSOCK(os.lstat(path).st_mode):
+        raise RuntimeError("control socket has been replaced")
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(path)
+    return s
 
 
 class QMP:
     def __init__(self, path):
-        self.s = socket.socket(socket.AF_UNIX)
-        self.s.settimeout(20)
-        self.s.connect(path)
+        self.s = connect(path, 20)
         self.f = self.s.makefile("rb")
         self._read()                       # greeting
         self.cmd("qmp_capabilities")
@@ -106,12 +112,15 @@ class QMP:
         if arguments:
             msg["arguments"] = arguments
         self.s.sendall(json.dumps(msg).encode() + b"\n")
-        while True:
+        deadline = time.time() + 30
+        while time.time() < deadline:      # skip events; never wait on a chatty peer forever
             r = self._read()
             if isinstance(r, dict) and "return" in r:
                 return r["return"]
             if isinstance(r, dict) and "error" in r:
-                raise RuntimeError(clean(r["error"].get("desc"), 300) if isinstance(r["error"], dict) else "error")
+                raise RuntimeError("QEMU refused: " + (one_line(r["error"].get("desc"), 200)
+                                                       if isinstance(r["error"], dict) else "error"))
+        raise RuntimeError("control socket did not answer")
 
     def events(self, *events):
         self.cmd("input-send-event", events=list(events))
@@ -131,18 +140,21 @@ class QMP:
 def guest(sess, cmd, wait=30, **kw):
     """One request/response with the in-guest agent. The reply is untrusted."""
     rid = secrets.token_hex(8)
-    s = socket.socket(socket.AF_UNIX)
-    s.settimeout(wait)
+    deadline = time.time() + wait
+    s = connect(os.path.join(sess, "vm", "ctl.sock"), wait)
     try:
-        s.connect(os.path.join(sess, "vm", "ctl.sock"))
         s.sendall(json.dumps(dict(kw, id=rid, cmd=cmd)).encode() + b"\n")
         buf = b""
+        total = 0
         while True:
+            if time.time() > deadline:     # a trickle of junk must not hold us (and the lock) forever
+                raise socket.timeout()
             chunk = s.recv(65536)
             if not chunk:
                 raise RuntimeError("guest agent closed the channel")
             buf += chunk
-            if len(buf) > MAX_REPLY:
+            total += len(chunk)
+            if len(buf) > MAX_REPLY or total > 4 * MAX_REPLY:
                 raise RuntimeError("guest reply too large")
             while b"\n" in buf:
                 line, _, buf = buf.partition(b"\n")
@@ -161,7 +173,9 @@ def guest(sess, cmd, wait=30, **kw):
 def guest_ok(sess, cmd, wait=30, **kw):
     r = guest(sess, cmd, wait=wait, **kw)
     if r.get("ok") is not True:
-        raise RuntimeError("guest agent: " + (clean(r.get("error"), 300) or "failed"))
+        # The reason is the guest's own words: one line, clearly labelled, never free-form.
+        raise RuntimeError("the guest agent reported a failure (untrusted text): %r"
+                           % (one_line(r.get("error"), 200) or "no reason given"))
     return r
 
 
@@ -210,17 +224,50 @@ def combo_keys(combo):
 
 # --- pointer ------------------------------------------------------------------
 
-def screen_size(q, sess):
-    """Actual size of the VM's screen right now, measured from a host-side screen dump."""
-    tmp = os.path.join(sess, "vm", "size-%s.png" % secrets.token_hex(4))
-    q.cmd("screendump", filename=tmp, format="png")
+def screen_dump(q, sess):
+    """(width, height, RGB bytes) of the VM's screen, from a raw dump that QEMU writes.
+
+    The dump is the simplest format there is (PPM: a three-line header, then pixels) and is
+    checked to the byte, so even a QEMU that has been taken over can hand back nothing but
+    a rectangle of colours.
+    """
+    tmp = os.path.join(sess, "vm", "dump-%s.ppm" % secrets.token_hex(8))
+    q.cmd("screendump", filename=tmp, format="ppm")
     try:
-        return read_png(tmp)[1:]
+        # NOFOLLOW/NONBLOCK + regular-file check: QEMU can write in this directory, so never
+        # follow a link, or hang on a pipe, that it left in place of the dump.
+        fd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError("screen dump is not a regular file")
+            data = f.read(MAX_DUMP + 1)
     finally:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+    m = re.match(rb"P6\n(\d{1,5}) (\d{1,5})\n255\n", data)
+    if not m:
+        raise RuntimeError("screen dump is malformed")
+    w, h = int(m.group(1)), int(m.group(2))
+    pixels = data[m.end():]
+    if not (0 < w <= MAX_SIDE and 0 < h <= MAX_SIDE) or len(pixels) != w * h * 3:
+        raise RuntimeError("screen dump is malformed")
+    return w, h, pixels
+
+
+def png(w, h, rgb):
+    """Encode RGB pixels as a PNG, here on the trusted side."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"".join(b"\0" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+
+
+def screen_size(q, sess):
+    """Actual size of the VM's screen right now."""
+    return screen_dump(q, sess)[:2]
 
 
 def pointer(q, sess, x, y):
@@ -241,45 +288,46 @@ def button(q, name):
 
 # --- commands -----------------------------------------------------------------
 
-def read_png(path):
-    # O_NOFOLLOW: QEMU can write in this directory; never follow a link it planted.
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
-        data = f.read(MAX_PNG + 1)
-    if len(data) > MAX_PNG or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
-        raise RuntimeError("screenshot is not a sane PNG")
-    w, h = struct.unpack(">II", data[16:24])
-    return data, w, h
-
-
 def cmd_screenshot(sess, args):
     out = os.path.abspath(args[0] if args else "websandbox-screenshot.png")
-    tmp = os.path.join(sess, "vm", "shot-%s.png" % secrets.token_hex(4))
-    QMP(os.path.join(sess, "vm", "qmp.sock")).cmd("screendump", filename=tmp, format="png")
+    # Only ever creates or replaces a .png: this command cannot be talked into overwriting
+    # a shell profile, a key file or anything else that matters.
+    if not out.lower().endswith(".png"):
+        die("the screenshot file name must end in .png")
+    w, h, pixels = screen_dump(QMP(os.path.join(sess, "vm", "qmp.sock")), sess)
+    # A fixed scratch name beside the target (the jail allows exactly these two paths).
+    tmp = os.path.join(os.path.dirname(out), ".%s.websandbox-tmp" % os.path.basename(out))
     try:
-        data, w, h = read_png(tmp)
-    finally:
+        os.unlink(tmp)                     # a leftover from an interrupted run
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(png(w, h, pixels))
+        os.replace(tmp, out)               # replaces a link itself, never what it points to
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-    with open(out, "wb") as f:
-        f.write(data)
+        raise
     print("%s %dx%d" % (out, w, h))
 
 
 def cmd_wait(sess, args):
-    """Block until a steerable session exists and its browser answers."""
+    """Block until the browser in this session answers."""
     deadline = time.time() + (float(args[0]) if args else 120)
-    while time.time() < deadline:
-        sess = find_session(required=False)      # the session may still be starting
+    while True:
         try:
-            if sess and guest(sess, "ping", wait=5).get("browser") is True:
+            if guest(sess, "ping", wait=5).get("browser") is True:
                 print("ready")
                 return
         except (RuntimeError, OSError):
             pass
+        if time.time() >= deadline:
+            die("browser did not come up in time")
         time.sleep(1)
-    die("browser did not come up in time")
 
 
 def cmd_goto(sess, args):
@@ -328,7 +376,7 @@ def cmd_exec(sess, args):
     if not args:
         die("usage: exec [--timeout SECONDS] COMMAND")
     r = guest_ok(sess, "exec", wait=timeout + 20, command=" ".join(args), timeout=timeout)
-    code = r.get("code") if type(r.get("code")) is int else 1
+    code = r.get("code") if type(r.get("code")) is int and -255 <= r.get("code") <= 255 else 1
     timed_out = r.get("timed_out") is True
     untrusted_block(["exit: %d%s%s" % (code, " (timed out and killed)" if timed_out else "",
                                        " (output truncated)" if r.get("truncated") is True else ""),
@@ -454,19 +502,18 @@ COMMANDS = {"wait": cmd_wait, "screenshot": cmd_screenshot, "goto": cmd_goto, "t
 
 
 def main():
+    os.closerange(3, 4096)        # keep nothing the caller happened to leave open
     args = sys.argv[2:]
-    if not args or args[0] not in COMMANDS:
+    if SESSION == "help" or not args or args[0] not in COMMANDS:
         print(USAGE)
-        sys.exit(0 if args[:1] in (["help"], ["--help"], ["-h"]) else 2)
+        sys.exit(0 if SESSION == "help" else 2)
     try:
-        if args[0] == "wait":
-            return cmd_wait(None, args[1:])
-        sess = find_session()
-        lock = open(os.path.join(sess, "host", "ctl.lock"), "w")
-        fcntl.flock(lock, fcntl.LOCK_EX)      # one command at a time per session
-        COMMANDS[args[0]](sess, args[1:])
+        if args[0] != "wait":
+            lock = open(os.path.join(SESSION, "host", "ctl.lock"), "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)      # one command at a time per session
+        COMMANDS[args[0]](SESSION, args[1:])
     except (RuntimeError, OSError) as e:
-        die(str(e)[:400])
+        die(" ".join(str(e).split())[:400])
 
 
 if __name__ == "__main__":
